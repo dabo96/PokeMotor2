@@ -1,0 +1,54 @@
+#version 460 core
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(r16f, binding = 0) uniform image3D uGlobalSDF;
+
+uniform sampler3D uMeshSDF;
+
+// Mesh SDF bounds (local space)
+uniform vec3 uMeshAABBMin;
+uniform vec3 uMeshAABBMax;
+
+// Transform: world → mesh local
+uniform mat4 uWorldToLocal;
+
+// Global grid bounds
+uniform vec3 uGridMin;
+uniform vec3 uGridMax;
+uniform int uResolution;
+
+// Pass index: 0 = first mesh (overwrite), >0 = min with existing
+uniform int uPassIndex;
+
+void main() {
+    ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+    if (any(greaterThanEqual(coord, ivec3(uResolution)))) return;
+
+    // World-space position of this voxel
+    vec3 worldPos = uGridMin + (vec3(coord) + 0.5) / float(uResolution) * (uGridMax - uGridMin);
+
+    // Transform to mesh local space
+    vec3 localPos = (uWorldToLocal * vec4(worldPos, 1.0)).xyz;
+
+    // Sample mesh SDF (convert local pos to UV within mesh AABB)
+    vec3 uv = (localPos - uMeshAABBMin) / (uMeshAABBMax - uMeshAABBMin);
+
+    float dist;
+    if (any(lessThan(uv, vec3(-0.05))) || any(greaterThan(uv, vec3(1.05)))) {
+        // Outside mesh AABB — use large positive distance
+        vec3 clampedLocal = clamp(localPos, uMeshAABBMin, uMeshAABBMax);
+        dist = length(localPos - clampedLocal);
+    } else {
+        // Inside AABB — sample SDF texture
+        uv = clamp(uv, vec3(0.0), vec3(1.0));
+        dist = texture(uMeshSDF, uv).r;
+    }
+
+    // Compose with global: take minimum distance (union of all SDFs)
+    if (uPassIndex == 0) {
+        imageStore(uGlobalSDF, coord, vec4(dist));
+    } else {
+        float existing = imageLoad(uGlobalSDF, coord).r;
+        imageStore(uGlobalSDF, coord, vec4(min(existing, dist)));
+    }
+}

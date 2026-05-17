@@ -1,0 +1,202 @@
+#version 460 core
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(r16f, binding = 0) writeonly uniform image3D uSDFTexture;
+
+struct Triangle {
+    vec4 v0; // xyz = position, w = padding (std430 alignment)
+    vec4 v1;
+    vec4 v2;
+};
+
+layout(std430, binding = 1) readonly buffer TriangleBuffer {
+    Triangle triangles[];
+};
+
+// BVH for triangle queries. Internal nodes: triCount = 0, leftFirst = left
+// child index (right child is always leftFirst + 1). Leaf nodes: triCount > 0,
+// leftFirst is the first triangle in the (BVH-reordered) triangle list.
+struct BVHNode {
+    vec3 aabbMin;
+    int  leftFirst;
+    vec3 aabbMax;
+    int  triCount;
+};
+
+layout(std430, binding = 2) readonly buffer BVHNodeBuffer {
+    BVHNode nodes[];
+};
+
+uniform int uTriangleCount;
+uniform int uBVHNodeCount;
+uniform vec3 uAABBMin;
+uniform vec3 uAABBMax;
+uniform int uResolution;
+
+vec3 ClosestPointOnTriangle(vec3 p, vec3 a, vec3 b, vec3 c) {
+    vec3 ab = b - a, ac = c - a, ap = p - a;
+    float d1 = dot(ab, ap), d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) return a;
+
+    vec3 bp = p - b;
+    float d3 = dot(ab, bp), d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) return b;
+
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        float v = d1 / (d1 - d3);
+        return a + v * ab;
+    }
+
+    vec3 cp = p - c;
+    float d5 = dot(ab, cp), d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) return c;
+
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        float w = d2 / (d2 - d6);
+        return a + w * ac;
+    }
+
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + w * (c - b);
+    }
+
+    float denom = 1.0 / (va + vb + vc);
+    float v = vb * denom;
+    float w = vc * denom;
+    return a + ab * v + ac * w;
+}
+
+bool RayTriangleIntersect(vec3 o, vec3 d, vec3 v0, vec3 v1, vec3 v2) {
+    vec3 e1 = v1 - v0;
+    vec3 e2 = v2 - v0;
+    vec3 h = cross(d, e2);
+    float a = dot(e1, h);
+    if (abs(a) < 1e-7) return false;
+
+    float f = 1.0 / a;
+    vec3 s = o - v0;
+    float u = f * dot(s, h);
+    if (u < 0.0 || u > 1.0) return false;
+
+    vec3 q = cross(s, e1);
+    float v = f * dot(d, q);
+    if (v < 0.0 || u + v > 1.0) return false;
+
+    float t = f * dot(e2, q);
+    return t > 1e-7;
+}
+
+// Squared distance from point p to an AABB. Zero if p is inside the box.
+float DistSqToAABB(vec3 p, vec3 boxMin, vec3 boxMax) {
+    vec3 d = max(boxMin - p, max(vec3(0.0), p - boxMax));
+    return dot(d, d);
+}
+
+// Closest point query traversing the BVH. Prunes subtrees whose AABB is
+// farther than the current best. Stack-based DFS — depth 32 is plenty for
+// trees with < 2^32 leaves.
+float ClosestPointBVH(vec3 p) {
+    int stack[32];
+    int sp = 0;
+    stack[sp++] = 0;
+    float minDistSq = 1e20;
+
+    while (sp > 0) {
+        int idx = stack[--sp];
+        BVHNode node = nodes[idx];
+
+        if (DistSqToAABB(p, node.aabbMin, node.aabbMax) >= minDistSq) continue;
+
+        if (node.triCount > 0) {
+            for (int i = 0; i < node.triCount; ++i) {
+                Triangle t = triangles[node.leftFirst + i];
+                vec3 closest = ClosestPointOnTriangle(p, t.v0.xyz, t.v1.xyz, t.v2.xyz);
+                vec3 diff = closest - p;
+                float dSq = dot(diff, diff);
+                if (dSq < minDistSq) minDistSq = dSq;
+            }
+        } else {
+            // Push both children. Right child is always at leftFirst + 1 by
+            // construction (BVH::Fill pre-allocates them adjacently).
+            int left = node.leftFirst;
+            if (sp + 2 <= 32) {
+                stack[sp++] = left;
+                stack[sp++] = left + 1;
+            }
+        }
+    }
+    return sqrt(minDistSq);
+}
+
+// Counts ray-triangle intersections along a ray. Used for the parity-test
+// inside/outside vote in the SDF generator. Traverses BVH with slab-test
+// pruning on each node.
+int CountRayIntersectionsBVH(vec3 ro, vec3 rd) {
+    vec3 invD = 1.0 / rd;
+    int stack[32];
+    int sp = 0;
+    stack[sp++] = 0;
+    int count = 0;
+
+    while (sp > 0) {
+        int idx = stack[--sp];
+        BVHNode node = nodes[idx];
+
+        vec3 t0 = (node.aabbMin - ro) * invD;
+        vec3 t1 = (node.aabbMax - ro) * invD;
+        vec3 tmin = min(t0, t1);
+        vec3 tmax = max(t0, t1);
+        float entry = max(max(tmin.x, tmin.y), tmin.z);
+        float exit  = min(min(tmax.x, tmax.y), tmax.z);
+        if (entry > exit || exit < 0.0) continue;
+
+        if (node.triCount > 0) {
+            for (int i = 0; i < node.triCount; ++i) {
+                Triangle t = triangles[node.leftFirst + i];
+                if (RayTriangleIntersect(ro, rd, t.v0.xyz, t.v1.xyz, t.v2.xyz)) {
+                    count++;
+                }
+            }
+        } else {
+            int left = node.leftFirst;
+            if (sp + 2 <= 32) {
+                stack[sp++] = left;
+                stack[sp++] = left + 1;
+            }
+        }
+    }
+    return count;
+}
+
+void main() {
+    ivec3 voxelCoord = ivec3(gl_GlobalInvocationID.xyz);
+    if (any(greaterThanEqual(voxelCoord, ivec3(uResolution)))) return;
+
+    // Voxel center in world space.
+    vec3 pos = uAABBMin + (vec3(voxelCoord) + 0.5) / float(uResolution) * (uAABBMax - uAABBMin);
+
+    // Pass 1: unsigned distance to the closest triangle via BVH-pruned query.
+    float minDist = ClosestPointBVH(pos);
+
+    // Pass 2: sign via parity-test rays in 6 cardinal directions, majority vote.
+    // The BVH makes each ray ~O(log N + leaf_size) instead of O(N), so the
+    // 6-axis vote stays affordable even for high-poly meshes.
+    int insideVotes = 0;
+    vec3 dirs[6] = vec3[6](
+        vec3( 1.0, 0.0, 0.0), vec3(-1.0,  0.0,  0.0),
+        vec3( 0.0, 1.0, 0.0), vec3( 0.0, -1.0,  0.0),
+        vec3( 0.0, 0.0, 1.0), vec3( 0.0,  0.0, -1.0)
+    );
+    for (int d = 0; d < 6; ++d) {
+        int hits = CountRayIntersectionsBVH(pos, dirs[d]);
+        if ((hits & 1) == 1) insideVotes++;
+    }
+
+    float signedDist = (insideVotes >= 4) ? -minDist : minDist;
+
+    imageStore(uSDFTexture, voxelCoord, vec4(signedDist));
+}

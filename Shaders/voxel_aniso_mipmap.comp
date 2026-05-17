@@ -1,0 +1,83 @@
+#version 460 core
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+// Source radiance (this face) and opacity at src mip — sampled for HW trilinear interp.
+uniform sampler3D uSrcTexture;
+uniform sampler3D uOpacitySrc;
+uniform int uSrcMip;
+uniform int uDstSize;
+uniform int uFaceIndex; // 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z
+
+// Destination mip (write via image)
+layout(r11f_g11f_b10f, binding = 0) writeonly uniform image3D uDstMip;
+
+// Round 4 C1: Front-to-back composition of the 2×2×2 source block along the
+// face's axis (book p.22 Eq6). The 4 "front" voxels (on the +face side) are
+// blended with the 4 "back" voxels weighted by (1 - opacity_front). This is
+// the canonical anisotropic mip from Crassin 2011 and kills the light-leak
+// through walls at coarse mip levels.
+
+void main() {
+    ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+    if (any(greaterThanEqual(coord, ivec3(uDstSize)))) return;
+
+    vec3 uv = (vec3(coord) + 0.5) / float(uDstSize);
+    float srcTexelSize = 1.0 / float(uDstSize * 2);
+
+    // Read the 2×2×2 block of radiance + opacity at the source mip.
+    vec3  c[2][2][2];
+    float a[2][2][2];
+    for (int z = 0; z < 2; z++) {
+        for (int y = 0; y < 2; y++) {
+            for (int x = 0; x < 2; x++) {
+                vec3 offset = vec3(x, y, z) - 0.5; // -0.5 or +0.5
+                vec3 sampleUV = uv + offset * srcTexelSize;
+                c[x][y][z] = textureLod(uSrcTexture, sampleUV, float(uSrcMip)).rgb;
+                a[x][y][z] = textureLod(uOpacitySrc, sampleUV, float(uSrcMip)).r;
+            }
+        }
+    }
+
+    // Pick the front index (1 = high coord, 0 = low coord) along the face axis
+    // and iterate the perpendicular plane to do 4 front-to-back composites.
+    vec3 result = vec3(0.0);
+
+    // Over-composition (front-to-back):
+    //   C = α_front · c_front + (1 - α_front) · α_back · c_back
+    // The α factors are critical: without them, radiance is amplified ~1.5×
+    // per mip level, causing exponential wash at coarse mips.
+    if (uFaceIndex == 0 || uFaceIndex == 1) {
+        // X-axis face
+        int frontX = (uFaceIndex == 0) ? 1 : 0;
+        int backX  = 1 - frontX;
+        for (int z = 0; z < 2; z++) {
+            for (int y = 0; y < 2; y++) {
+                float aF = a[frontX][y][z];
+                result += aF * c[frontX][y][z] + (1.0 - aF) * a[backX][y][z] * c[backX][y][z];
+            }
+        }
+    } else if (uFaceIndex == 2 || uFaceIndex == 3) {
+        // Y-axis face
+        int frontY = (uFaceIndex == 2) ? 1 : 0;
+        int backY  = 1 - frontY;
+        for (int z = 0; z < 2; z++) {
+            for (int x = 0; x < 2; x++) {
+                float aF = a[x][frontY][z];
+                result += aF * c[x][frontY][z] + (1.0 - aF) * a[x][backY][z] * c[x][backY][z];
+            }
+        }
+    } else {
+        // Z-axis face (uFaceIndex == 4 or 5)
+        int frontZ = (uFaceIndex == 4) ? 1 : 0;
+        int backZ  = 1 - frontZ;
+        for (int y = 0; y < 2; y++) {
+            for (int x = 0; x < 2; x++) {
+                float aF = a[x][y][frontZ];
+                result += aF * c[x][y][frontZ] + (1.0 - aF) * a[x][y][backZ] * c[x][y][backZ];
+            }
+        }
+    }
+
+    result *= 0.25; // average over the 4 composited columns
+    imageStore(uDstMip, coord, vec4(result, 0.0));
+}

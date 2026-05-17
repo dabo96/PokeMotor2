@@ -1,0 +1,97 @@
+#version 460 core
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// GBuffer
+uniform sampler2D gPosition;
+uniform sampler2D gNormal;
+
+// Camera
+uniform vec3 uCameraPos;
+
+// Screen
+uniform int uWidth;
+uniform int uHeight;
+
+// Mode: 0 = count only (pass 1), 1 = scatter to sorted buffer (pass 3)
+uniform int uMode;
+
+#define NUM_BINS 64
+#define BIN_GRID 8
+
+// Buffers
+layout(std430, binding = 0) buffer RayCount {
+    uint totalRayCount;
+};
+
+layout(std430, binding = 1) buffer BinCounters {
+    uint binCounters[NUM_BINS];
+};
+
+layout(std430, binding = 2) buffer BinOffsets {
+    uint binOffsets[NUM_BINS];
+};
+
+layout(std430, binding = 3) buffer ScatterCounters {
+    uint scatterCounters[NUM_BINS];
+};
+
+layout(std430, binding = 4) buffer SortedRays {
+    uint sortedPixels[];
+};
+
+// ---- Octahedral direction mapping ----
+// Maps a 3D direction to a 2D [0,1]² coordinate for bin classification
+
+vec2 DirToOctahedral(vec3 dir) {
+    vec3 n = dir / (abs(dir.x) + abs(dir.y) + abs(dir.z));
+    if (n.z < 0.0) {
+        n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0,
+                                          n.y >= 0.0 ? 1.0 : -1.0);
+    }
+    return n.xy * 0.5 + 0.5;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= uWidth || pixel.y >= uHeight) return;
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(uWidth, uHeight);
+
+    // Read GBuffer
+    vec3 normal = texture(gNormal, uv).rgb;
+    float roughness = texture(gNormal, uv).a;
+
+    // Skip background and very rough surfaces. Cutoff lifted from 0.35 to 0.70
+    // in Ronda 2 to admit GGX-importance-sampled rough reflections. Binning still
+    // uses the deterministic mirror direction R = reflect(-V, N) for packet
+    // coherence — the trace shader does its own VNDF sampling per pixel.
+    if (length(normal) < 0.1 || roughness >= 0.70) return;
+
+    normal = normalize(normal);
+    vec3 worldPos = texture(gPosition, uv).rgb;
+    vec3 V = normalize(uCameraPos - worldPos);
+    float NdotV = max(dot(normal, V), 0.0);
+
+    // Skip grazing angles
+    if (NdotV <= 0.15) return;
+
+    // Compute reflection direction
+    vec3 R = reflect(-V, normal);
+
+    // Classify into direction bin using octahedral mapping
+    vec2 oct = DirToOctahedral(R);
+    ivec2 cell = clamp(ivec2(oct * float(BIN_GRID)), ivec2(0), ivec2(BIN_GRID - 1));
+    uint binId = uint(cell.y * BIN_GRID + cell.x);
+
+    if (uMode == 0) {
+        // Pass 1: count only
+        atomicAdd(totalRayCount, 1);
+        atomicAdd(binCounters[binId], 1);
+    } else {
+        // Pass 3: scatter to sorted position
+        uint localIdx = atomicAdd(scatterCounters[binId], 1);
+        uint sortedPos = binOffsets[binId] + localIdx;
+        uint packedPixel = uint(pixel.x) | (uint(pixel.y) << 16);
+        sortedPixels[sortedPos] = packedPixel;
+    }
+}

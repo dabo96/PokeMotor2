@@ -1,0 +1,91 @@
+#version 460 core
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Current frame's indirect GI (written by lighting pass MRT)
+uniform sampler2D uGICurrent;
+
+// Previous frame's filtered GI (history)
+uniform sampler2D uGIHistory;
+
+// Motion vectors for reprojection
+uniform sampler2D uMotionTex;
+
+// Depth for disocclusion detection
+uniform sampler2D uDepthCurrent;
+
+// Output: filtered GI for this frame (also becomes next frame's history)
+layout(rgba16f, binding = 0) writeonly uniform image2D uGIOutput;
+
+uniform vec2 uResolution;
+uniform float uBlendFactor; // 0.9 = 90% history, 0.1 = 10% current (default)
+
+// Neighborhood clamping in YCoCg to prevent ghosting
+vec3 RGBtoYCoCg(vec3 rgb) {
+    float Y  = dot(rgb, vec3(0.25, 0.5, 0.25));
+    float Co = dot(rgb, vec3(0.5, 0.0, -0.5));
+    float Cg = dot(rgb, vec3(-0.25, 0.5, -0.25));
+    return vec3(Y, Co, Cg);
+}
+
+vec3 YCoCgToRGB(vec3 ycocg) {
+    float Y = ycocg.x, Co = ycocg.y, Cg = ycocg.z;
+    return vec3(Y + Co - Cg, Y + Cg, Y - Co - Cg);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= int(uResolution.x) || coord.y >= int(uResolution.y)) return;
+
+    vec2 uv = (vec2(coord) + 0.5) / uResolution;
+
+    // Current frame GI
+    vec3 current = texture(uGICurrent, uv).rgb;
+
+    // Reproject using motion vectors
+    vec2 motion = texture(uMotionTex, uv).rg;
+    vec2 prevUV = uv - motion;
+
+    // Check if reprojected UV is valid
+    bool validHistory = prevUV.x >= 0.0 && prevUV.x <= 1.0 &&
+                        prevUV.y >= 0.0 && prevUV.y <= 1.0;
+
+    if (!validHistory) {
+        // No valid history, use current frame directly
+        imageStore(uGIOutput, coord, vec4(current, 1.0));
+        return;
+    }
+
+    vec3 history = texture(uGIHistory, prevUV).rgb;
+
+    // Neighborhood clamping: compute AABB of 3x3 neighborhood in YCoCg space
+    vec3 minYCoCg = vec3(1e10);
+    vec3 maxYCoCg = vec3(-1e10);
+    vec3 momentSum = vec3(0.0);
+
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            vec2 sampleUV = uv + vec2(dx, dy) / uResolution;
+            vec3 sample_rgb = texture(uGICurrent, sampleUV).rgb;
+            vec3 sample_ycocg = RGBtoYCoCg(sample_rgb);
+            minYCoCg = min(minYCoCg, sample_ycocg);
+            maxYCoCg = max(maxYCoCg, sample_ycocg);
+            momentSum += sample_ycocg;
+        }
+    }
+
+    // Slightly expand the AABB to allow soft blending
+    vec3 center = momentSum / 9.0;
+    vec3 halfExtent = (maxYCoCg - minYCoCg) * 0.5 + 0.001;
+    minYCoCg = center - halfExtent * 1.25;
+    maxYCoCg = center + halfExtent * 1.25;
+
+    // Clamp history to neighborhood AABB
+    vec3 historyYCoCg = RGBtoYCoCg(history);
+    historyYCoCg = clamp(historyYCoCg, minYCoCg, maxYCoCg);
+    history = YCoCgToRGB(historyYCoCg);
+
+    // Blend: mostly history for temporal stability, some current for responsiveness
+    vec3 result = mix(current, history, uBlendFactor);
+
+    imageStore(uGIOutput, coord, vec4(result, 1.0));
+}

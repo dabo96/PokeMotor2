@@ -1,0 +1,228 @@
+#version 460 core
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+// Previous frame anisotropic radiance (read via samplers for mipmapped cone tracing)
+uniform sampler3D uRadiancePrev[6]; // +X, -X, +Y, -Y, +Z, -Z
+uniform sampler3D uOpacity;
+
+// Voxel surface normal (Round 3 D2) — defines the hemisphere for indirect bounce.
+// Without this, the bounce traced 14 cones over the full sphere, integrating
+// "light from below the surface" that doesn't physically exist.
+uniform sampler3D uVoxelNormal;
+
+// Global SDF for acceleration (skip empty space, better occlusion)
+uniform sampler3D uGlobalSDF;
+uniform bool uSDFEnabled;
+
+// Albedo for energy modulation (each bounce multiplies by albedo)
+layout(rgba8, binding = 0) readonly uniform image3D uVoxelAlbedo;
+
+// Current frame radiance (read-write: we ADD bounce contribution to direct light)
+layout(r11f_g11f_b10f, binding = 1) uniform image3D uRadiancePosX;
+layout(r11f_g11f_b10f, binding = 2) uniform image3D uRadianceNegX;
+layout(r11f_g11f_b10f, binding = 3) uniform image3D uRadiancePosY;
+layout(r11f_g11f_b10f, binding = 4) uniform image3D uRadianceNegY;
+layout(r11f_g11f_b10f, binding = 5) uniform image3D uRadiancePosZ;
+layout(r11f_g11f_b10f, binding = 6) uniform image3D uRadianceNegZ;
+
+uniform int uResolution;
+uniform vec3 uGridMin;
+uniform vec3 uGridMax;
+
+// Path regularization (Ray Tracing Gems Ch 17, Pharr): on bounces after the first,
+// inflate cone apertures so subsequent samples integrate a wider footprint. Wider
+// footprint = flatter sampling distribution = fewer rare ultra-bright contributions
+// (the "fireflies" of multi-bounce GI). 0 = first bounce, no inflation.
+uniform int uBounceIndex;
+
+// Sample SDF at UV coordinates (returns signed distance in UV space roughly)
+float SampleSDF(vec3 uv) {
+    if (any(lessThan(uv, vec3(0.0))) || any(greaterThan(uv, vec3(1.0))))
+        return 0.5;
+    // SDF stores world-space distance; convert to UV-space
+    float worldDist = texture(uGlobalSDF, uv).r;
+    float gridExtent = (uGridMax.x - uGridMin.x);
+    return worldDist / gridExtent;
+}
+
+// Sample anisotropic radiance from prev-frame, weighted by cone direction
+vec3 SampleAnisoPrev(vec3 uv, vec3 dir, float mip) {
+    float wPosX = max(dir.x, 0.0);
+    float wNegX = max(-dir.x, 0.0);
+    float wPosY = max(dir.y, 0.0);
+    float wNegY = max(-dir.y, 0.0);
+    float wPosZ = max(dir.z, 0.0);
+    float wNegZ = max(-dir.z, 0.0);
+
+    vec3 result = vec3(0.0);
+    result += textureLod(uRadiancePrev[0], uv, mip).rgb * wPosX;
+    result += textureLod(uRadiancePrev[1], uv, mip).rgb * wNegX;
+    result += textureLod(uRadiancePrev[2], uv, mip).rgb * wPosY;
+    result += textureLod(uRadiancePrev[3], uv, mip).rgb * wNegY;
+    result += textureLod(uRadiancePrev[4], uv, mip).rgb * wPosZ;
+    result += textureLod(uRadiancePrev[5], uv, mip).rgb * wNegZ;
+
+    return result;
+}
+
+// Trace a short cone through the prev-frame voxel grid
+// SDF-accelerated: skip known empty space to reduce texture fetches
+vec3 TraceConeVoxel(vec3 originUV, vec3 direction, float aperture) {
+    float voxelSize = 1.0 / float(uResolution);
+
+    vec3 acc = vec3(0.0);
+    float occAcc = 0.0;
+    float dist = voxelSize * 2.0;
+    float maxDist = 0.5;
+
+    // SDF acceleration: if we know there's empty space ahead, start further out
+    if (uSDFEnabled) {
+        float sdfDist = SampleSDF(originUV);
+        if (sdfDist > voxelSize * 3.0) {
+            dist = max(dist, sdfDist * 0.8);
+        }
+    }
+
+    while (dist < maxDist && occAcc < 0.95) {
+        vec3 sampleUV = originUV + direction * dist;
+
+        if (any(lessThan(sampleUV, vec3(0.0))) || any(greaterThan(sampleUV, vec3(1.0)))) break;
+
+        float diameter = 2.0 * aperture * dist;
+        float mip = log2(max(diameter / voxelSize, 1.0));
+
+        vec3 radiance = SampleAnisoPrev(sampleUV, direction, mip);
+        float opacity = textureLod(uOpacity, sampleUV, mip).r;
+
+        // Single SDF sample reused for both occlusion and step acceleration
+        float sdfDist = uSDFEnabled ? SampleSDF(sampleUV) : 0.0;
+
+        if (uSDFEnabled && sdfDist < 0.0) {
+            opacity = max(opacity, 1.0);
+        }
+
+        float a = opacity * (1.0 - occAcc);
+        // Per-cone firefly compression (Ray Tracing Gems Ch 17 §17.3, Pharr).
+        // A bright face hit by a single cone can dominate the bounce sum; soft-clamp
+        // by luma so single peaks don't survive into the radiance grid.
+        vec3 contrib = radiance * a;
+        float lum = dot(contrib, vec3(0.2126, 0.7152, 0.0722));
+        contrib /= (1.0 + lum * 0.1);
+        acc += contrib;
+        occAcc += a;
+
+        // SDF-accelerated stepping: jump through empty space
+        float step = max(diameter * 0.5, voxelSize);
+        if (uSDFEnabled) {
+            step = max(step, sdfDist * 0.8);
+        }
+        dist += step;
+    }
+
+    return acc;
+}
+
+void main() {
+    ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+    if (any(greaterThanEqual(coord, ivec3(uResolution)))) return;
+
+    // Early out for empty voxels
+    vec4 albedoData = imageLoad(uVoxelAlbedo, coord);
+    if (albedoData.a < 0.01) return;
+
+    vec3 albedo = albedoData.rgb;
+    vec3 originUV = (vec3(coord) + 0.5) / float(uResolution);
+
+    // Trace 14 cones: 6 axial + 8 diagonal for better spherical coverage.
+    // Diagonal cones fill the gaps between axis directions, reducing light bleeding
+    // and improving energy distribution symmetry.
+    float regFactor = 1.0 + 0.3 * float(uBounceIndex);  // path regularization
+    float axialAperture = 0.577 * regFactor;   // tan(30°) for axial cones
+    float diagAperture = 0.404 * regFactor;    // tan(22°) for narrower diagonal cones
+
+    const float D = 0.577350; // 1/sqrt(3)
+
+    const vec3 dirs[14] = vec3[14](
+        // 6 axial directions
+        vec3( 1, 0, 0), vec3(-1, 0, 0),
+        vec3( 0, 1, 0), vec3( 0,-1, 0),
+        vec3( 0, 0, 1), vec3( 0, 0,-1),
+        // 8 diagonal directions (corners of cube, normalized)
+        vec3( D, D, D), vec3( D, D,-D),
+        vec3( D,-D, D), vec3( D,-D,-D),
+        vec3(-D, D, D), vec3(-D, D,-D),
+        vec3(-D,-D, D), vec3(-D,-D,-D)
+    );
+
+    // Weights: axial cones get more weight (direct face alignment),
+    // diagonal cones get less (they contribute to multiple faces)
+    const float axialW = 1.0;
+    const float diagW = 0.5;
+
+    // Accumulate bounced radiance per face from all 14 cones
+    vec3 bouncePosX = vec3(0.0), bounceNegX = vec3(0.0);
+    vec3 bouncePosY = vec3(0.0), bounceNegY = vec3(0.0);
+    vec3 bouncePosZ = vec3(0.0), bounceNegZ = vec3(0.0);
+
+    // Sample the voxel's surface normal to orient the hemisphere.
+    // Decode RGB[0,1] → [-1,1]; check magnitude to detect missing/degenerate normals
+    // (some voxels may have albedo but no valid normal — fall back to spherical).
+    vec3 nRaw = texelFetch(uVoxelNormal, coord, 0).rgb * 2.0 - 1.0;
+    float nMag = length(nRaw);
+    bool hasNormal = nMag > 0.5;
+    vec3 N = hasNormal ? (nRaw / nMag) : vec3(0.0);
+
+    // Dynamic total weight: only cones above the hemisphere contribute.
+    float totalWeight = 0.0;
+
+    for (int i = 0; i < 14; i++) {
+        // Lambertian hemisphere weight: cosTheta clips cones below surface
+        // and scales the rest by their alignment with N (book p.16 Eq3).
+        // Without a valid normal, fall back to uniform spherical weighting.
+        float cosTheta = hasNormal ? max(dot(dirs[i], N), 0.0) : 1.0;
+        if (hasNormal && cosTheta < 0.01) continue;
+
+        float apt = (i < 6) ? axialAperture : diagAperture;
+        float w = (i < 6) ? axialW : diagW;
+        float weight = w * cosTheta;
+
+        vec3 bounced = TraceConeVoxel(originUV, dirs[i], apt) * albedo * weight;
+
+        // Distribute to faces based on opposite direction (light comes from dirs[i])
+        vec3 fromDir = -dirs[i];
+        bouncePosX += bounced * max(fromDir.x, 0.0);
+        bounceNegX += bounced * max(-fromDir.x, 0.0);
+        bouncePosY += bounced * max(fromDir.y, 0.0);
+        bounceNegY += bounced * max(-fromDir.y, 0.0);
+        bouncePosZ += bounced * max(fromDir.z, 0.0);
+        bounceNegZ += bounced * max(-fromDir.z, 0.0);
+
+        totalWeight += weight;
+    }
+
+    // Normalize by accumulated weight (skipped/clipped cones don't count)
+    if (totalWeight > 0.0001) {
+        float invW = 1.0 / totalWeight;
+        bouncePosX *= invW;
+        bounceNegX *= invW;
+        bouncePosY *= invW;
+        bounceNegY *= invW;
+        bouncePosZ *= invW;
+        bounceNegZ *= invW;
+    }
+
+    // Add bounce contribution to current (direct) radiance
+    vec3 curPosX = imageLoad(uRadiancePosX, coord).rgb;
+    vec3 curNegX = imageLoad(uRadianceNegX, coord).rgb;
+    vec3 curPosY = imageLoad(uRadiancePosY, coord).rgb;
+    vec3 curNegY = imageLoad(uRadianceNegY, coord).rgb;
+    vec3 curPosZ = imageLoad(uRadiancePosZ, coord).rgb;
+    vec3 curNegZ = imageLoad(uRadianceNegZ, coord).rgb;
+
+    imageStore(uRadiancePosX, coord, vec4(curPosX + bouncePosX, 0.0));
+    imageStore(uRadianceNegX, coord, vec4(curNegX + bounceNegX, 0.0));
+    imageStore(uRadiancePosY, coord, vec4(curPosY + bouncePosY, 0.0));
+    imageStore(uRadianceNegY, coord, vec4(curNegY + bounceNegY, 0.0));
+    imageStore(uRadiancePosZ, coord, vec4(curPosZ + bouncePosZ, 0.0));
+    imageStore(uRadianceNegZ, coord, vec4(curNegZ + bounceNegZ, 0.0));
+}

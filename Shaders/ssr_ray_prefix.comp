@@ -1,0 +1,74 @@
+#version 460 core
+layout(local_size_x = 64) in;
+
+#define NUM_BINS 64
+
+layout(std430, binding = 0) buffer BinCounters {
+    uint binCounters[NUM_BINS];
+};
+
+layout(std430, binding = 1) buffer BinOffsets {
+    uint binOffsets[NUM_BINS];
+};
+
+layout(std430, binding = 2) buffer RayCount {
+    uint totalRayCount;
+};
+
+layout(std430, binding = 3) buffer IndirectDispatch {
+    uint numGroupsX;
+    uint numGroupsY;
+    uint numGroupsZ;
+};
+
+shared uint sharedCounters[NUM_BINS];
+shared uint sharedPrefix[NUM_BINS];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    // Load bin counters
+    sharedCounters[tid] = binCounters[tid];
+    barrier();
+
+    // Exclusive prefix sum (Blelloch scan for 64 elements)
+    // Up-sweep (reduce)
+    sharedPrefix[tid] = sharedCounters[tid];
+    barrier();
+
+    for (uint stride = 1; stride < NUM_BINS; stride <<= 1) {
+        uint idx = (tid + 1) * (stride << 1) - 1;
+        if (idx < NUM_BINS) {
+            sharedPrefix[idx] += sharedPrefix[idx - stride];
+        }
+        barrier();
+    }
+
+    // Set last element to zero for exclusive scan
+    if (tid == 0) {
+        sharedPrefix[NUM_BINS - 1] = 0;
+    }
+    barrier();
+
+    // Down-sweep
+    for (uint stride = NUM_BINS >> 1; stride >= 1; stride >>= 1) {
+        uint idx = (tid + 1) * (stride << 1) - 1;
+        if (idx < NUM_BINS) {
+            uint temp = sharedPrefix[idx - stride];
+            sharedPrefix[idx - stride] = sharedPrefix[idx];
+            sharedPrefix[idx] += temp;
+        }
+        barrier();
+    }
+
+    // Write results
+    binOffsets[tid] = sharedPrefix[tid];
+
+    // Thread 0: write indirect dispatch arguments
+    if (tid == 0) {
+        uint total = totalRayCount;
+        numGroupsX = (total + 255u) / 256u;
+        numGroupsY = 1u;
+        numGroupsZ = 1u;
+    }
+}

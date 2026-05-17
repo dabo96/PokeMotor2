@@ -1,0 +1,289 @@
+#version 460 core
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// GBuffer inputs
+uniform sampler2D gPosition;
+uniform sampler2D gNormal;
+uniform sampler2D gAlbedo;
+
+// Hi-Z depth pyramid
+uniform sampler2D uHiZ;
+
+// Previous frame lit scene (for reflection color lookup)
+uniform sampler2D uPrevFrame;
+
+// Camera
+uniform mat4 uView;
+uniform mat4 uProjection;
+uniform mat4 uInvView;
+uniform mat4 uInvProjection;
+uniform vec3 uCameraPos;
+
+// Light (for contact shadows)
+uniform vec3 uLightDir;
+
+// Settings
+uniform int uWidth;
+uniform int uHeight;
+uniform int uHiZMipLevels;
+uniform float uContactShadowLength;  // world-space max ray length for contact shadows
+uniform float uSSRMaxDistance;        // screen-space max ray distance for reflections
+uniform float uSSRThickness;         // depth threshold for hit detection
+uniform bool uSkipSSR;               // true when sorted ray pipeline handles SSR
+uniform int uFrameId;                // increments per frame for blue-noise rotation
+
+// ---- Random sampling helpers ----
+float HashPixel(vec2 uv, float seed) {
+    vec3 p = vec3(uv * 1237.0, seed * 71.0);
+    p = fract(p * vec3(443.8975, 397.2973, 491.1871));
+    p += dot(p, p.yzx + 19.19);
+    return fract(p.x * p.y * p.z);
+}
+
+// Heitz 2018 VNDF — see ssr_packet_trace.comp for derivation citations.
+vec3 SampleGGXVNDF(vec3 Ve, float alpha, float u1, float u2) {
+    vec3 Vh = normalize(vec3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    vec3 T1 = (lensq > 0.0) ? vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+    vec3 T2 = cross(Vh, T1);
+    float r = sqrt(u1);
+    float phi = 2.0 * 3.14159265359 * u2;
+    float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    float s = 0.5 * (1.0 + Vh.z);
+    t2 = (1.0 - s) * sqrt(1.0 - t1 * t1) + s * t2;
+    vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+    return normalize(vec3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)));
+}
+
+// Outputs
+layout(rg16f, binding = 0) writeonly uniform image2D uContactShadowOut; // R = shadow, G = unused
+layout(rgba16f, binding = 1) writeonly uniform image2D uSSROut;         // RGB = color, A = confidence
+
+// ---- Utilities ----
+
+vec3 WorldToScreen(vec3 worldPos) {
+    vec4 clip = uProjection * uView * vec4(worldPos, 1.0);
+    vec3 ndc = clip.xyz / clip.w;
+    return vec3(ndc.xy * 0.5 + 0.5, ndc.z * 0.5 + 0.5);
+}
+
+// ---- Screen-Space Ray March (linear with Hi-Z acceleration) ----
+
+struct RayHit {
+    bool hit;
+    vec2 uv;
+    float confidence;
+};
+
+RayHit TraceScreenSpaceRay(vec3 worldOrigin, vec3 worldDir, float maxDistance, int maxSteps, float thickness) {
+    RayHit result;
+    result.hit = false;
+    result.uv = vec2(0.0);
+    result.confidence = 0.0;
+
+    // Project ray start and a point along the ray to screen space
+    vec3 rayEnd = worldOrigin + worldDir * maxDistance;
+    vec3 ssStart = WorldToScreen(worldOrigin);
+    vec3 ssEnd = WorldToScreen(rayEnd);
+
+    // Clip to screen bounds
+    if (ssStart.z < 0.0 || ssStart.z > 1.0) return result;
+
+    vec3 ssDir = ssEnd - ssStart;
+    vec2 ssPixelDir = ssDir.xy * vec2(uWidth, uHeight);
+    float pixelLength = length(ssPixelDir);
+
+    if (pixelLength < 1.0) return result;
+
+    // Step size: march ~1 pixel at a time (adjusted by Hi-Z for acceleration)
+    int steps = min(maxSteps, int(pixelLength));
+    vec3 ssStep = ssDir / float(steps);
+
+    vec3 ssPos = ssStart + ssStep; // skip first sample (self-intersection)
+
+    // Mip selection driven by step footprint: stepSizePixels = pixelLength/steps,
+    // matching Hi-Z tile is at log2(stepSizePixels). Constant across iterations
+    // because the step size is constant.
+    float stepSizePixels = pixelLength / float(steps);
+    float mipLevel = min(max(0.0, log2(stepSizePixels)), float(uHiZMipLevels - 1));
+
+    for (int i = 0; i < steps; i++) {
+        // Check screen bounds
+        if (ssPos.x < 0.0 || ssPos.x > 1.0 || ssPos.y < 0.0 || ssPos.y > 1.0) break;
+        if (ssPos.z < 0.0 || ssPos.z > 1.0) break;
+
+        // Sample Hi-Z at the step-matched mip
+        float sceneDepth = textureLod(uHiZ, ssPos.xy, mipLevel).r;
+
+        // Hit test: ray depth is behind the scene depth (within thickness)
+        float depthDiff = ssPos.z - sceneDepth;
+        if (depthDiff > 0.0 && depthDiff < thickness) {
+            result.hit = true;
+            result.uv = ssPos.xy;
+
+            // Fade confidence at screen edges
+            vec2 edgeFade = smoothstep(vec2(0.0), vec2(0.05), ssPos.xy)
+                          * smoothstep(vec2(0.0), vec2(0.05), vec2(1.0) - ssPos.xy);
+            result.confidence = edgeFade.x * edgeFade.y;
+
+            // Fade with distance traveled
+            float distFade = 1.0 - float(i) / float(steps);
+            result.confidence *= distFade;
+
+            return result;
+        }
+
+        // If ray is far in front of scene, accelerate by skipping a step.
+        // Only worth it for fine mips — at coarse mips the step is already wide.
+        if (depthDiff < -thickness * 4.0 && mipLevel < 2.0) {
+            ssPos += ssStep; // double step
+        }
+
+        ssPos += ssStep;
+    }
+
+    return result;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= uWidth || pixel.y >= uHeight) return;
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(uWidth, uHeight);
+
+    // Read GBuffer
+    vec3 worldPos = texture(gPosition, uv).rgb;
+    vec3 normal = texture(gNormal, uv).rgb;
+    float roughness = texture(gNormal, uv).a;
+    float metallic = texture(gPosition, uv).a;
+    vec3 albedo = texture(gAlbedo, uv).rgb;
+
+    // Skip background
+    if (length(normal) < 0.1) {
+        imageStore(uContactShadowOut, pixel, vec4(1.0, 0.0, 0.0, 0.0));
+        imageStore(uSSROut, pixel, vec4(0.0));
+        return;
+    }
+    normal = normalize(normal);
+
+    // ---- Contact Shadows ----
+    // Perspective-correct ray march: interpolate in clip space (linear), then
+    // divide by W at each step for correct screen coords + depth.
+    // Linear interpolation in screen-space Z is WRONG under perspective —
+    // it causes false hits at regular step intervals (arc/stripe artifacts).
+    float contactShadow = 1.0;
+    {
+        vec3 L = normalize(-uLightDir);
+        vec3 wsStart = worldPos + normal * 0.02;
+        vec3 wsEnd = wsStart + L * uContactShadowLength;
+
+        // Project both endpoints to clip space (BEFORE perspective divide)
+        vec4 clipStart = uProjection * uView * vec4(wsStart, 1.0);
+        vec4 clipEnd = uProjection * uView * vec4(wsEnd, 1.0);
+
+        // Determine step count from screen-space pixel distance
+        vec2 ssA = (clipStart.xy / clipStart.w) * 0.5 + 0.5;
+        vec2 ssB = (clipEnd.xy / clipEnd.w) * 0.5 + 0.5;
+        float pixelDist = length((ssB - ssA) * vec2(uWidth, uHeight));
+        int steps = clamp(int(pixelDist), 4, 64);
+
+        // Jitter start offset to convert step banding into invisible noise
+        float jitter = fract(sin(dot(uv, vec2(12.9898, 78.233))) * 43758.5453);
+
+        for (int i = 0; i < steps; i++) {
+            float t = (float(i) + jitter + 1.0) / float(steps + 1);
+
+            // Linear interpolation in clip space IS perspective-correct
+            vec4 clipPos = mix(clipStart, clipEnd, t);
+            if (clipPos.w <= 0.0) break;
+
+            // Perspective divide gives correct screen coords + depth
+            vec3 ndc = clipPos.xyz / clipPos.w;
+            vec2 ssUV = ndc.xy * 0.5 + 0.5;
+            float rayZ = ndc.z * 0.5 + 0.5;
+
+            if (ssUV.x < 0.0 || ssUV.x > 1.0 || ssUV.y < 0.0 || ssUV.y > 1.0) break;
+
+            float sceneDepth = textureLod(uHiZ, ssUV, 0.0).r;
+            float depthDiff = rayZ - sceneDepth;
+
+            if (depthDiff > 0.0 && depthDiff < 0.01) {
+                float fade = 1.0 - t;
+                contactShadow = mix(1.0, 0.0, fade * 0.7);
+                break;
+            }
+        }
+    }
+    imageStore(uContactShadowOut, pixel, vec4(contactShadow, 0.0, 0.0, 0.0));
+
+    // ---- SSR (Screen-Space Reflections) ----
+    vec4 ssrResult = vec4(0.0);
+
+    // When sorted ray pipeline is active, skip SSR here (just clear to 0)
+    if (uSkipSSR) {
+        imageStore(uSSROut, pixel, ssrResult);
+        return;
+    }
+
+    // Trace reflections for smooth-to-medium-rough surfaces (cutoff lifted to 0.70
+    // in Ronda 2 since GGX VNDF importance sampling makes rough reflections viable).
+    if (roughness < 0.70) {
+        vec3 V = normalize(uCameraPos - worldPos);
+        float NdotV = max(dot(normal, V), 0.0);
+
+        // Skip grazing angles where SSR is unreliable (< ~20 degrees)
+        if (NdotV > 0.15) {
+            // GGX VNDF importance sampling (see ssr_packet_trace.comp for rationale).
+            vec3 up = abs(normal.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+            vec3 T = normalize(cross(up, normal));
+            vec3 B = cross(normal, T);
+            mat3 TBN = mat3(T, B, normal);
+            vec3 V_ts = vec3(dot(V, T), dot(V, B), dot(V, normal));
+
+            float fseed = float(uFrameId);
+            float u1 = HashPixel(uv, fseed * 1.7 + 0.1);
+            float u2 = HashPixel(uv, fseed * 1.7 + 0.5);
+            float alpha = roughness * roughness;
+            vec3 H_ts = SampleGGXVNDF(V_ts, alpha, u1, u2);
+            vec3 H = TBN * H_ts;
+            vec3 R = reflect(-V, H);
+            if (dot(R, normal) <= 0.0) R = reflect(-V, normal);
+
+            // Depth-scaled self-intersection offset (see ssr_packet_trace.comp).
+            float eyeDepth = max(0.01, -(uView * vec4(worldPos, 1.0)).z);
+            float pixelFootprint = eyeDepth * 2.0 / float(uHeight);
+            vec3 origin = worldPos + normal * max(pixelFootprint * 2.0, 0.01);
+            float maxDist = uSSRMaxDistance * (1.0 - roughness * roughness);
+
+            RayHit hit = TraceScreenSpaceRay(origin, R, maxDist, 48, uSSRThickness);
+
+            // Back-face rejection: skip hits where the surface normal points along R
+            // (the reflected ray is striking the back of an object — physically invalid).
+            if (hit.hit) {
+                vec3 nHit = texture(gNormal, hit.uv).rgb;
+                if (length(nHit) > 0.1 && dot(normalize(nHit), R) > 0.0) {
+                    hit.hit = false;
+                }
+            }
+
+            if (hit.hit) {
+                vec3 reflectedColor = texture(uPrevFrame, hit.uv).rgb;
+
+                // Pre-multiply by Fresnel-Schlick at the source pixel (see
+                // ssr_packet_trace.comp for the rationale — Ronda 4 M3).
+                vec3 F0 = mix(vec3(0.04), albedo, metallic);
+                vec3 F = F0 + (vec3(1.0) - F0) * pow(clamp(1.0 - NdotV, 0.0, 1.0), 5.0);
+                reflectedColor *= F;
+
+                // Fade by roughness and viewing angle.
+                float roughFade = smoothstep(0.70, 0.05, roughness);
+                float angleFade = smoothstep(0.15, 0.4, NdotV);
+
+                // Firefly compression moved to ssr_svgf_spatial.comp (Ronda 4 M4).
+                ssrResult = vec4(reflectedColor, hit.confidence * roughFade * angleFade);
+            }
+        }
+    }
+    imageStore(uSSROut, pixel, ssrResult);
+}

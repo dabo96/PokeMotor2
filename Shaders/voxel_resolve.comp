@@ -1,0 +1,64 @@
+#version 460 core
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+// Albedo accumulators: 2 packed R32UI textures.
+//   AlbedoRG = (R_sum<<16) | G_sum   — atomicAdd sums per channel.
+//   AlbedoBC = (B_sum<<16) | count   — count of fragments contributing.
+layout(r32ui, binding = 0) readonly uniform uimage3D uAccumAlbedoRG;
+layout(r32ui, binding = 1) readonly uniform uimage3D uAccumAlbedoBC;
+// Normal & Emissive: max-based packed (count(8) | B(8) | G(8) | R(8))
+layout(r32ui, binding = 2) readonly uniform uimage3D uAccumNormal;
+layout(r32ui, binding = 3) readonly uniform uimage3D uAccumEmissive;
+
+// Resolved output (RGBA8)
+layout(rgba8, binding = 4) writeonly uniform image3D uAlbedoOut;
+layout(rgba8, binding = 5) writeonly uniform image3D uNormalOut;
+layout(rgba8, binding = 6) writeonly uniform image3D uEmissiveOut;
+
+uniform int uResolution;
+
+void main() {
+    ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+    if (any(greaterThanEqual(coord, ivec3(uResolution)))) return;
+
+    uint packedRG = imageLoad(uAccumAlbedoRG, coord).r;
+    uint packedBC = imageLoad(uAccumAlbedoBC, coord).r;
+
+    uint count = packedBC & 0xFFFFu;
+
+    if (count == 0u) {
+        imageStore(uAlbedoOut, coord, vec4(0.0));
+        imageStore(uNormalOut, coord, vec4(0.0));
+        imageStore(uEmissiveOut, coord, vec4(0.0));
+        return;
+    }
+
+    // Albedo: divide each channel's sum by count to get the true average.
+    float invCount = 1.0 / (float(count) * 255.0);
+    float r = float((packedRG >> 16u) & 0xFFFFu) * invCount;
+    float g = float( packedRG        & 0xFFFFu) * invCount;
+    float b = float((packedBC >> 16u) & 0xFFFFu) * invCount;
+    imageStore(uAlbedoOut, coord, vec4(r, g, b, 1.0));
+
+    // Normal: atomicMax-decoded RGB → re-normalize to [-1,1] then re-pack to [0,1].
+    uint packedNormal = imageLoad(uAccumNormal, coord).r;
+    float nr = float(packedNormal & 0xFFu) / 255.0;
+    float ng = float((packedNormal >> 8u) & 0xFFu) / 255.0;
+    float nb = float((packedNormal >> 16u) & 0xFFu) / 255.0;
+    vec3 N = vec3(nr, ng, nb) * 2.0 - 1.0;
+    float len = length(N);
+    if (len > 0.001) N /= len;
+    imageStore(uNormalOut, coord, vec4(N * 0.5 + 0.5, 1.0));
+
+    // Emissive: atomicMax-decoded RGB.
+    uint packedEmissive = imageLoad(uAccumEmissive, coord).r;
+    uint emCount = (packedEmissive >> 24u) & 0xFFu;
+    if (emCount > 0u) {
+        float er = float(packedEmissive & 0xFFu) / 255.0;
+        float eg = float((packedEmissive >> 8u) & 0xFFu) / 255.0;
+        float eb = float((packedEmissive >> 16u) & 0xFFu) / 255.0;
+        imageStore(uEmissiveOut, coord, vec4(er, eg, eb, 1.0));
+    } else {
+        imageStore(uEmissiveOut, coord, vec4(0.0));
+    }
+}

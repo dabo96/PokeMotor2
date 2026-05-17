@@ -1,0 +1,122 @@
+#version 460 core
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// Output: R = soft shadow, G = SDF AO
+layout(rg16f, binding = 0) writeonly uniform image2D uOutput;
+
+// Input: GBuffer
+uniform sampler2D gPosition;
+uniform sampler2D gNormal;
+
+// Global SDF
+uniform sampler3D uGlobalSDF;
+uniform vec3 uGridMin;
+uniform vec3 uGridMax;
+uniform int uSDFResolution;
+
+// Light (direction TO the light, normalized). Re-introduced in Ronda 5 M5
+// after the 6-axis sign vote made the SDF reliable enough for shadow tracing.
+uniform vec3 uLightDir;
+
+// Screen dimensions
+uniform int uWidth;
+uniform int uHeight;
+
+float SampleSDF(vec3 worldPos) {
+    vec3 uv = (worldPos - uGridMin) / (uGridMax - uGridMin);
+    if (any(lessThan(uv, vec3(0.0))) || any(greaterThan(uv, vec3(1.0)))) {
+        return length((uGridMax - uGridMin)) * 0.5;
+    }
+    return texture(uGlobalSDF, uv).r;
+}
+
+// SDF directional soft shadow with Quilez 2020 penumbra estimation.
+// Trusts the signed distance (no abs() workaround) — Ronda 5 M5 made the sign
+// determination robust enough that thin geometry no longer flips sign.
+float SDFShadow(vec3 origin, vec3 dir, float maxDist) {
+    float result = 1.0;
+    float voxelSize = (uGridMax.x - uGridMin.x) / float(uSDFResolution);
+    float t = voxelSize * 2.0;
+    float prevD = 1e20;
+    float softness = 2.0;
+
+    for (int i = 0; i < 32; i++) {
+        vec3 p = origin + dir * t;
+        float d = SampleSDF(p);
+
+        if (d < voxelSize * 0.5) {
+            result = 0.0;
+            break;
+        }
+
+        // Quilez 2020 penumbra estimate.
+        float y = d * d / (2.0 * prevD);
+        float penumbra = sqrt(max(d * d - y * y, 0.0)) / max(t - y, 0.001);
+        result = min(result, softness * penumbra);
+        prevD = d;
+
+        t += max(d, voxelSize);
+        if (t > maxDist) break;
+    }
+
+    return clamp(result, 0.0, 1.0);
+}
+
+// SDF AO: hemisphere occlusion from nearby SDF geometry.
+// Only darkens where geometry is genuinely close (within a few voxels).
+float SDFAO(vec3 origin, vec3 normal) {
+    float ao = 0.0;
+    float voxelSize = (uGridMax.x - uGridMin.x) / float(uSDFResolution);
+
+    // 4 samples at moderate distances.
+    // Start at 3.0 voxels (not 2.0) to avoid self-occlusion on curved
+    // geometry — sphere surfaces have their own voxels within 2 voxels distance.
+    float distances[4] = float[4](
+        voxelSize * 3.0,
+        voxelSize * 6.0,
+        voxelSize * 10.0,
+        voxelSize * 16.0
+    );
+    float weights[4] = float[4](0.3, 0.3, 0.25, 0.15);
+
+    for (int i = 0; i < 4; i++) {
+        vec3 samplePos = origin + normal * distances[i];
+        float sdfDist = SampleSDF(samplePos);
+        // Only count as occlusion if geometry is closer than expected
+        float expected = distances[i];
+        float occlusion = clamp(1.0 - sdfDist / expected, 0.0, 1.0);
+        ao += occlusion * weights[i];
+    }
+
+    // Gentle AO — don't go below 0.3 to avoid the extreme darkening seen before
+    return clamp(1.0 - ao, 0.3, 1.0);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= uWidth || pixel.y >= uHeight) return;
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(uWidth, uHeight);
+
+    vec3 fragPos = texture(gPosition, uv).rgb;
+    vec3 normal = texture(gNormal, uv).rgb;
+
+    if (length(normal) < 0.1) {
+        imageStore(uOutput, pixel, vec4(1.0, 1.0, 0.0, 0.0));
+        return;
+    }
+    normal = normalize(normal);
+
+    float voxelSize = (uGridMax.x - uGridMin.x) / float(uSDFResolution);
+    vec3 origin = fragPos + normal * voxelSize * 3.0;
+
+    // SDF directional shadow reactivated in Ronda 5 M5. Range capped at 16 voxels
+    // (~12% of the grid) — far enough to add fine penumbra detail that CSM misses,
+    // short enough to avoid duplicating the broad CSM shadow at lower resolution.
+    float shadow = SDFShadow(origin, normalize(uLightDir), voxelSize * 16.0);
+
+    // Ambient occlusion
+    float ao = SDFAO(origin, normal);
+
+    imageStore(uOutput, pixel, vec4(shadow, ao, 0.0, 0.0));
+}

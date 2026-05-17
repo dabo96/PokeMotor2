@@ -1,0 +1,330 @@
+#version 460 core
+layout(local_size_x = 256) in;
+
+// GBuffer
+uniform sampler2D gPosition;
+uniform sampler2D gNormal;
+uniform sampler2D gAlbedo;     // needed to compute F0 = mix(0.04, albedo, metallic)
+
+// Hi-Z depth pyramid
+uniform sampler2D uHiZ;
+
+// Previous frame lit scene (for reflection color lookup)
+uniform sampler2D uPrevFrame;
+
+// Camera
+uniform mat4 uView;
+uniform mat4 uProjection;
+uniform vec3 uCameraPos;
+
+// Settings
+uniform int uWidth;
+uniform int uHeight;
+uniform int uHiZMipLevels;
+uniform float uSSRMaxDistance;
+uniform float uSSRThickness;
+uniform int uFrameId;       // increments per frame for blue-noise rotation
+
+// ---- Random sampling helpers ----
+// Per-pixel hash (deterministic, matches lighting_pass.frag::HashPixel).
+float HashPixel(vec2 uv, float seed) {
+    vec3 p = vec3(uv * 1237.0, seed * 71.0);
+    p = fract(p * vec3(443.8975, 397.2973, 491.1871));
+    p += dot(p, p.yzx + 19.19);
+    return fract(p.x * p.y * p.z);
+}
+
+// Halton low-discrepancy sequence — far better distribution than pseudo-random
+// hashes for importance sampling. Indexed by frame; the per-pixel uniqueness comes
+// from a Cranley-Patterson rotation below.
+float Halton(uint i, uint b) {
+    float f = 1.0;
+    float r = 0.0;
+    for (int k = 0; k < 16 && i > 0u; k++) {
+        f /= float(b);
+        r += f * float(i % b);
+        i /= b;
+    }
+    return r;
+}
+
+// Ray Tracing Gems Ch 25 (PICA PICA, p.447): Halton 2,3 indexed by frame, rotated
+// per-pixel via Cranley-Patterson so neighbouring pixels see decorrelated
+// sequences while each pixel sees a low-discrepancy sequence across frames.
+vec2 HaltonCP(uint frameId, vec2 uv) {
+    float h1 = Halton(frameId + 1u, 2u);
+    float h2 = Halton(frameId + 1u, 3u);
+    vec2 off = vec2(HashPixel(uv, 0.1), HashPixel(uv, 0.7));
+    return vec2(fract(h1 + off.x), fract(h2 + off.y));
+}
+
+// Heitz 2018: "Sampling the GGX Distribution of Visible Normals".
+// Returns a microfacet half-vector H in tangent space (Z = surface normal).
+// Ve is the view direction in tangent space (pointing away from the surface).
+// alpha = roughness² (isotropic).
+vec3 SampleGGXVNDF(vec3 Ve, float alpha, float u1, float u2) {
+    // §3.2 Stretch view to hemisphere configuration
+    vec3 Vh = normalize(vec3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+    // §4.1 Orthonormal basis (with degenerate case)
+    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    vec3 T1 = (lensq > 0.0) ? vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+    vec3 T2 = cross(Vh, T1);
+    // §4.2 Parameterization of projected area
+    float r = sqrt(u1);
+    float phi = 2.0 * 3.14159265359 * u2;
+    float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    float s = 0.5 * (1.0 + Vh.z);
+    t2 = (1.0 - s) * sqrt(1.0 - t1 * t1) + s * t2;
+    // §4.3 Reproject onto hemisphere
+    vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+    // §3.4 Unstretch back
+    return normalize(vec3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)));
+}
+
+// Sorted ray buffer
+layout(std430, binding = 0) readonly buffer SortedRays {
+    uint sortedPixels[];
+};
+
+layout(std430, binding = 1) readonly buffer RayCount {
+    uint totalRayCount;
+};
+
+// Output
+layout(rgba16f, binding = 0) writeonly uniform image2D uSSROut;
+
+// ---- Shared memory for packet coherence analysis ----
+// All 256 threads store their directions for parallel reduction
+shared vec3 sharedDirSum[256];
+shared float sharedCoherence[256];
+
+// ---- Utilities ----
+
+vec3 WorldToScreen(vec3 worldPos) {
+    vec4 clip = uProjection * uView * vec4(worldPos, 1.0);
+    vec3 ndc = clip.xyz / clip.w;
+    return vec3(ndc.xy * 0.5 + 0.5, ndc.z * 0.5 + 0.5);
+}
+
+struct RayHit {
+    bool hit;
+    vec2 uv;
+    float confidence;
+};
+
+RayHit TraceScreenSpaceRay(vec3 worldOrigin, vec3 worldDir, float maxDistance,
+                            int maxSteps, float startMip) {
+    RayHit result;
+    result.hit = false;
+    result.uv = vec2(0.0);
+    result.confidence = 0.0;
+
+    vec3 rayEnd = worldOrigin + worldDir * maxDistance;
+    vec3 ssStart = WorldToScreen(worldOrigin);
+    vec3 ssEnd = WorldToScreen(rayEnd);
+
+    if (ssStart.z < 0.0 || ssStart.z > 1.0) return result;
+
+    vec3 ssDir = ssEnd - ssStart;
+    vec2 ssPixelDir = ssDir.xy * vec2(uWidth, uHeight);
+    float pixelLength = length(ssPixelDir);
+
+    if (pixelLength < 1.0) return result;
+
+    int steps = min(maxSteps, int(pixelLength));
+    vec3 ssStep = ssDir / float(steps);
+    vec3 ssPos = ssStart + ssStep; // skip first sample (self-intersection)
+
+    // Mip selection driven by step footprint: each step covers (pixelLength/steps)
+    // pixels, so the matching Hi-Z tile is at mip = log2(stepSizePixels). Constant
+    // across the loop because step size is constant. The packet-coherence startMip
+    // can raise this further when many rays share Hi-Z texels (cache benefit).
+    float stepSizePixels = pixelLength / float(steps);
+    float baseMip = max(0.0, log2(stepSizePixels));
+    float mipLevel = min(max(startMip, baseMip), float(uHiZMipLevels - 1));
+
+    for (int i = 0; i < steps; i++) {
+        if (ssPos.x < 0.0 || ssPos.x > 1.0 || ssPos.y < 0.0 || ssPos.y > 1.0) break;
+        if (ssPos.z < 0.0 || ssPos.z > 1.0) break;
+
+        float sceneDepth = textureLod(uHiZ, ssPos.xy, mipLevel).r;
+        float depthDiff = ssPos.z - sceneDepth;
+
+        if (depthDiff > 0.0 && depthDiff < uSSRThickness) {
+            result.hit = true;
+            result.uv = ssPos.xy;
+
+            // Edge fade
+            vec2 edgeFade = smoothstep(vec2(0.0), vec2(0.05), ssPos.xy)
+                          * smoothstep(vec2(0.0), vec2(0.05), vec2(1.0) - ssPos.xy);
+            result.confidence = edgeFade.x * edgeFade.y;
+
+            // Distance fade
+            result.confidence *= 1.0 - float(i) / float(steps);
+
+            return result;
+        }
+
+        // Accelerate when ray is well above geometry: skip a step. Only worth it
+        // for fine mips — at coarse mips the step is already wide.
+        if (depthDiff < -uSSRThickness * 4.0 && mipLevel < 2.0) {
+            ssPos += ssStep;
+        }
+
+        ssPos += ssStep;
+    }
+
+    return result;
+}
+
+void main() {
+    uint rayIdx = gl_GlobalInvocationID.x;
+    uint localIdx = gl_LocalInvocationID.x;
+    uint workgroupRayStart = gl_WorkGroupID.x * 256u;
+
+    // Determine how many isActive rays in this workgroup
+    uint workgroupRayCount = min(256u, totalRayCount - workgroupRayStart);
+    bool isActive = (rayIdx < totalRayCount);
+
+    // ---- Read ray data from GBuffer ----
+    vec3 R = vec3(0.0, 1.0, 0.0); // default direction
+    vec3 worldPos = vec3(0.0);
+    vec3 normal = vec3(0.0, 1.0, 0.0);
+    float roughness = 0.5;
+    float metallic = 0.0;
+    float NdotV = 0.5;
+    ivec2 pixel = ivec2(0);
+
+    vec3 albedo = vec3(0.5);
+    if (isActive) {
+        uint packedPixel = sortedPixels[rayIdx];
+        pixel = ivec2(packedPixel & 0xFFFFu, packedPixel >> 16u);
+        vec2 uv = (vec2(pixel) + 0.5) / vec2(uWidth, uHeight);
+
+        worldPos = texture(gPosition, uv).rgb;
+        normal = normalize(texture(gNormal, uv).rgb);
+        roughness = texture(gNormal, uv).a;
+        metallic = texture(gPosition, uv).a;
+        albedo = texture(gAlbedo, uv).rgb;
+
+        vec3 V = normalize(uCameraPos - worldPos);
+        NdotV = max(dot(normal, V), 0.0);
+
+        // GGX VNDF importance sampling: sample a microfacet normal H from the
+        // visible-normal distribution, then reflect V around H. For roughness=0
+        // this degenerates to mirror reflection (H = N). For higher roughness,
+        // the sampled H is perturbed from N in proportion to the GGX lobe.
+        vec3 up = abs(normal.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 T = normalize(cross(up, normal));
+        vec3 B = cross(normal, T);
+        mat3 TBN = mat3(T, B, normal);
+        vec3 V_ts = vec3(dot(V, T), dot(V, B), dot(V, normal));
+
+        vec2 xi = HaltonCP(uint(uFrameId), uv);
+        float u1 = xi.x;
+        float u2 = xi.y;
+        float alpha = roughness * roughness;
+        vec3 H_ts = SampleGGXVNDF(V_ts, alpha, u1, u2);
+        vec3 H = TBN * H_ts;
+
+        R = reflect(-V, H);
+        // Safety: VNDF can occasionally produce a reflection below the surface
+        // at grazing angles. Fall back to mirror reflect.
+        if (dot(R, normal) <= 0.0) R = reflect(-V, normal);
+    }
+
+    // ---- Packet coherence analysis (parallel reduction) ----
+    // Sum all directions in this workgroup to find average
+    sharedDirSum[localIdx] = isActive ? R : vec3(0.0);
+    barrier();
+
+    // Parallel reduction for direction sum
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (localIdx < s && localIdx + s < workgroupRayCount) {
+            sharedDirSum[localIdx] += sharedDirSum[localIdx + s];
+        }
+        barrier();
+    }
+
+    // Compute average direction (broadcast from thread 0)
+    vec3 avgDir;
+    if (localIdx == 0u) {
+        avgDir = normalize(sharedDirSum[0]);
+        sharedDirSum[0] = avgDir;
+    }
+    barrier();
+    avgDir = sharedDirSum[0];
+
+    // Compute coherence: min dot product with average (parallel reduction)
+    sharedCoherence[localIdx] = isActive ? dot(avgDir, R) : 1.0;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (localIdx < s && localIdx + s < workgroupRayCount) {
+            sharedCoherence[localIdx] = min(sharedCoherence[localIdx],
+                                             sharedCoherence[localIdx + s]);
+        }
+        barrier();
+    }
+
+    float dirCoherence = sharedCoherence[0];
+
+    // High coherence → rays access similar Hi-Z texels → can use coarser mip initially
+    // This reduces texture fetches for the first few steps where rays overlap
+    float startMip = 0.0;
+    if (dirCoherence > 0.98) startMip = 2.0;       // very tight packet: skip fine mips
+    else if (dirCoherence > 0.95) startMip = 1.0;   // moderately coherent
+    // else start at mip 0 (diverse directions)
+
+    if (!isActive) return;
+
+    // ---- Trace ray ----
+    // maxDist scales down with roughness so rough rays don't waste steps far away;
+    // coefficient tuned for the new 0.7 roughness cutoff (at 0.7 → ~30% distance).
+    float maxDist = uSSRMaxDistance * (1.0 - roughness * roughness);
+
+    // Self-intersection offset scaled by the world size of one screen pixel at
+    // this depth (≈ depth * 2 / height). A constant offset like 0.05m under-
+    // shoots at distance (skip-first-sample then samples too close to the surface)
+    // and over-shoots up close (loses contact reflections near the base of objects).
+    float eyeDepth = max(0.01, -(uView * vec4(worldPos, 1.0)).z);
+    float pixelFootprint = eyeDepth * 2.0 / float(uHeight);
+    vec3 origin = worldPos + normal * max(pixelFootprint * 2.0, 0.01);
+
+    RayHit hit = TraceScreenSpaceRay(origin, R, maxDist, 48, startMip);
+
+    // Back-face rejection: a hit where the surface normal points along R means the
+    // reflected ray is striking the back of an object — physically invalid because
+    // that face does not radiate toward the observer.
+    if (hit.hit) {
+        vec3 nHit = texture(gNormal, hit.uv).rgb;
+        if (length(nHit) > 0.1 && dot(normalize(nHit), R) > 0.0) {
+            hit.hit = false;
+        }
+    }
+
+    vec4 ssrResult = vec4(0.0);
+    if (hit.hit) {
+        vec3 reflectedColor = texture(uPrevFrame, hit.uv).rgb;
+
+        // Pre-multiply by Fresnel-Schlick at the source pixel. This embeds the
+        // material's chromaticity (F0 = 0.04 dielectric vs albedo for metal) into
+        // the signal BEFORE SVGF mixes neighbours — preventing colour bleed
+        // across material boundaries during denoising.
+        vec3 F0 = mix(vec3(0.04), albedo, metallic);
+        vec3 F = F0 + (vec3(1.0) - F0) * pow(clamp(1.0 - NdotV, 0.0, 1.0), 5.0);
+        reflectedColor *= F;
+
+        // Extended fade range to match the lifted 0.7 cutoff (Ronda 2).
+        float roughFade = smoothstep(0.70, 0.05, roughness);
+        float angleFade = smoothstep(0.15, 0.4, NdotV);
+
+        // Firefly compression moved to the end of ssr_svgf_spatial.comp (Ronda 4
+        // M4): SVGF must see linear HDR input for the A-Trous edge-stopping
+        // weights to compute correctly.
+        ssrResult = vec4(reflectedColor, hit.confidence * roughFade * angleFade);
+    }
+
+    imageStore(uSSROut, pixel, ssrResult);
+}

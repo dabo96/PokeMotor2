@@ -1,0 +1,196 @@
+#version 460 core
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// Current frame SSR result (noisy)
+uniform sampler2D uCurrentSSR;
+
+// Previous frame's SVGF-resolved SSR color
+uniform sampler2D uHistoryColor;
+
+// Previous frame's moments (R = 1st moment, G = 2nd moment, B = history length)
+uniform sampler2D uHistoryMoments;
+
+// GBuffer
+uniform sampler2D gNormal;
+uniform sampler2D gPosition;
+uniform sampler2D gMotion;
+
+// Outputs
+layout(rgba16f, binding = 0) writeonly uniform image2D uOutputColor;    // RGB = color, A = confidence
+layout(rgba16f, binding = 1) writeonly uniform image2D uOutputMoments;  // R = moment1, G = moment2, B = historyLen, A = variance
+
+uniform int uWidth;
+uniform int uHeight;
+uniform bool uHistoryValid;
+
+// ---- Color space utilities ----
+
+vec3 RGB2YCoCg(vec3 rgb) {
+    return vec3(
+        0.25 * rgb.r + 0.5 * rgb.g + 0.25 * rgb.b,
+        0.5 * rgb.r - 0.5 * rgb.b,
+        -0.25 * rgb.r + 0.5 * rgb.g - 0.25 * rgb.b
+    );
+}
+
+vec3 YCoCg2RGB(vec3 ycocg) {
+    return vec3(
+        ycocg.x + ycocg.y - ycocg.z,
+        ycocg.x + ycocg.z,
+        ycocg.x - ycocg.y - ycocg.z
+    );
+}
+
+float Luminance(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= uWidth || pixel.y >= uHeight) return;
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(uWidth, uHeight);
+    vec2 texelSize = 1.0 / vec2(uWidth, uHeight);
+
+    // Read current frame
+    vec4 currentData = texture(uCurrentSSR, uv);
+    vec3 currentColor = currentData.rgb;
+    float currentConfidence = currentData.a;
+    float currentLum = Luminance(currentColor);
+
+    // Read current geometry
+    vec3 currentNormal = normalize(texture(gNormal, uv).rgb);
+    vec3 currentPos = texture(gPosition, uv).rgb;
+    float currentDepth = length(currentPos);
+
+    // No history: output current frame directly with initial moments
+    if (!uHistoryValid) {
+        imageStore(uOutputColor, pixel, vec4(currentColor, currentConfidence));
+        // Initial moments: moment1 = lum, moment2 = lum^2, historyLen = 1
+        float variance = 1.0; // high variance initially to trigger strong spatial filtering
+        imageStore(uOutputMoments, pixel, vec4(currentLum, currentLum * currentLum, 1.0, variance));
+        return;
+    }
+
+    // Reproject using motion vectors
+    vec2 motion = texture(gMotion, uv).rg;
+    vec2 historyUV = uv - motion;
+
+    // Out of bounds: no valid history
+    bool historyOOB = (historyUV.x < 0.0 || historyUV.x > 1.0 ||
+                       historyUV.y < 0.0 || historyUV.y > 1.0);
+
+    if (historyOOB) {
+        imageStore(uOutputColor, pixel, vec4(currentColor, currentConfidence));
+        imageStore(uOutputMoments, pixel, vec4(currentLum, currentLum * currentLum, 1.0, 1.0));
+        return;
+    }
+
+    // Read history
+    vec4 historyColorData = texture(uHistoryColor, historyUV);
+    vec3 historyColor = historyColorData.rgb;
+    float historyConfidence = historyColorData.a;
+
+    vec4 historyMomentsData = texture(uHistoryMoments, historyUV);
+    float histMoment1 = historyMomentsData.r;
+    float histMoment2 = historyMomentsData.g;
+    float historyLength = historyMomentsData.b;
+
+    // ---- Geometry rejection ----
+    // Normal consistency
+    vec3 historyNormal = texture(gNormal, historyUV).rgb;
+    float normalDot = dot(normalize(historyNormal), currentNormal);
+    bool normalReject = (normalDot < 0.8); // ~37 degree threshold
+
+    // Depth consistency (relative to avoid scale issues)
+    vec3 historyPos = texture(gPosition, historyUV).rgb;
+    float historyDepth = length(historyPos);
+    float depthDiff = abs(currentDepth - historyDepth) / max(currentDepth, 0.001);
+    bool depthReject = (depthDiff > 0.1); // 10% relative depth change
+
+    // Full rejection: reset history
+    if (normalReject || depthReject) {
+        imageStore(uOutputColor, pixel, vec4(currentColor, currentConfidence));
+        imageStore(uOutputMoments, pixel, vec4(currentLum, currentLum * currentLum, 1.0, 1.0));
+        return;
+    }
+
+    // ---- Karis luma-weight rejection (Ch 25 PICA PICA p.452) ----
+    // Hard YCoCg clamp replaced by soft weight exp2(-10 * luma_distance), where
+    // distance is measured in standard deviations from the local mean. The hard
+    // clamp biases history toward the bbox edge (visible as colour darkening on
+    // sharp specular highlights); the soft weight rejects continuously, so
+    // pixels that survive aren't pushed into a colour they didn't have.
+    vec3 moment1 = vec3(0.0);
+    vec3 moment2 = vec3(0.0);
+
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec2 sampleUV = uv + vec2(x, y) * texelSize;
+            vec3 sc = RGB2YCoCg(texture(uCurrentSSR, sampleUV).rgb);
+            moment1 += sc;
+            moment2 += sc * sc;
+        }
+    }
+    moment1 /= 9.0;
+    moment2 /= 9.0;
+    vec3 sigma = sqrt(max(moment2 - moment1 * moment1, vec3(0.0)));
+
+    vec3 historyYCoCg = RGB2YCoCg(historyColor);
+    float lumaDist = abs(historyYCoCg.x - moment1.x) / max(sigma.x, 1e-4);
+    float karisW = exp2(-10.0 * lumaDist);  // 1 = trust history, 0 = reject
+
+    // ---- Adaptive temporal blend ----
+    // More history → trust it more (asymptotically approaches max blend)
+    float motionLength = length(motion) * max(uWidth, uHeight);
+    // History length raised from 32 to 48 in Ronda 2 to absorb the extra variance
+    // introduced by GGX VNDF stochastic sampling on rough surfaces.
+    float maxHistoryLen = 48.0;
+    float newHistoryLen = min(historyLength + 1.0, maxHistoryLen);
+
+    // Base blend from history length: longer history = trust more
+    float alpha = max(1.0 / newHistoryLen, 0.03); // alpha = weight of current frame
+
+    // Motion reduces trust in history
+    alpha = mix(alpha, 0.5, clamp(motionLength * 0.3, 0.0, 1.0));
+
+    // If current has no hit but history does, decay history
+    if (currentConfidence < 0.01 && historyConfidence > 0.01) {
+        alpha = 0.15; // slow decay of previous reflection
+        newHistoryLen = max(newHistoryLen - 2.0, 1.0); // reduce history length
+    }
+
+    // If current has hit but history doesn't, trust current more
+    if (currentConfidence > 0.1 && historyConfidence < 0.01) {
+        alpha = 0.7;
+        newHistoryLen = 1.0;
+    }
+
+    // Karis luma weight: when reprojected history deviates strongly from the
+    // local distribution, fade toward pure current. karisW=1 keeps the blend
+    // intact; karisW=0 forces alpha=1.
+    alpha = mix(1.0, alpha, karisW);
+    if (karisW < 0.5) {
+        newHistoryLen = max(newHistoryLen * karisW * 2.0, 1.0);
+    }
+
+    // Blend color
+    vec3 resultColor = mix(historyColor, currentColor, alpha);
+    float resultConfidence = mix(historyConfidence, currentConfidence, alpha);
+
+    // ---- Accumulate luminance moments for variance estimation ----
+    float resultLum = Luminance(resultColor);
+    float newMoment1 = mix(histMoment1, resultLum, alpha);
+    float newMoment2 = mix(histMoment2, resultLum * resultLum, alpha);
+
+    // Variance = E[X²] - E[X]²
+    float variance = max(newMoment2 - newMoment1 * newMoment1, 0.0);
+
+    // Boost variance when history is short (few samples = uncertain)
+    if (newHistoryLen < 4.0) {
+        variance = max(variance, 0.5);
+    }
+
+    imageStore(uOutputColor, pixel, vec4(resultColor, resultConfidence));
+    imageStore(uOutputMoments, pixel, vec4(newMoment1, newMoment2, newHistoryLen, variance));
+}

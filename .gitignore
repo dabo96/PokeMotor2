@@ -1,0 +1,24 @@
+# Build folders
+/build/
+/bin/
+/out/
+
+# Visual Studio / CMake
+.vs/
+CMakeFiles/
+CMakeCache.txt
+cmake-build-*/
+
+# Compiled binaries
+*.exe
+*.dll
+*.lib
+*.obj
+
+# Debug files
+*.pdb
+*.ilk
+
+# User settings
+.vscode/
+.claude/
